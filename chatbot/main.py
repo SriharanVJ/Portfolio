@@ -73,6 +73,15 @@ client = None
 
 # -------------------- Utility Functions --------------------
 def load_pdf(file_path: str) -> str:
+    # Clean text source (.md/.txt) is read as-is: PyPDF2 mangles bullets and
+    # column layout into \x7f garbage, which fed the bot garbled context
+    if file_path.lower().endswith((".md", ".txt")):
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception as e:
+            print(f"Error reading text file: {e}")
+            return ""
     text = ""
     try:
         with open(file_path, "rb") as f:
@@ -105,7 +114,6 @@ def build_faiss_index_from_file(file_path: str):
         raise RuntimeError("No text could be extracted from PDF.")
 
     chunks = chunk_text(text)
-    print("#############",chunks)
     documents = chunks
 
     embeddings = embedder.encode(chunks)
@@ -221,7 +229,10 @@ def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
         raise RuntimeError("FAISS index missing. Check PDF file.")
 
     t0 = time.perf_counter()
-    context = "\n".join(retrieve_context(user_input))
+    # k=5: the knowledge file is ~4k chars (~1k tokens) — retrieve every chunk
+    # so no section is hidden from the LLM. The old k=1 picked one wrong
+    # 1000-char slice per question, which caused most hallucinated answers.
+    context = "\n".join(retrieve_context(user_input, k=5))
     rag_s = time.perf_counter() - t0
 
     # Persona rules are shared by both providers: "Sri", the third-person AI
