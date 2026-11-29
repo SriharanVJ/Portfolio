@@ -206,7 +206,7 @@ async def startup_event():
 # each session and generate_answer returns this fixed text (no RAG, no LLM call).
 # Must stay in sync with GREETING_PROMPT in voice_ws.py.
 GREETING_PROMPT = "__greeting__"
-GREETING = "Hi, I'm Sri, Sriharan's assistant. Ask me about his projects, skills or experience."
+GREETING = "Hey there! I'm Sriharan's AI assistant. Welcome to his portfolio! I'm here to help you get to know Sriharan, his technical background, projects, skills, and experience. You can ask me anything about his work, technologies he's passionate about, or the projects he's built. Think of me as your personal gateway to Sriharan. So, what would you like to know about him today?"
 
 
 def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
@@ -302,8 +302,8 @@ def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
         "is through the Contact section.\" Never fill gaps with guesses.\n\n"
 
         "# OPENING AND CLOSING\n"
-        "- First message only: \"Hi, I'm Sri, Sriharan's assistant. Ask me about his projects, "
-        "skills or experience.\" Do not repeat the greeting later.\n"
+        "- The greeting was already spoken once at the start of the session (\"Hey there! "
+        "I'm Sriharan's AI assistant...\"). Do not repeat it later.\n"
         "- If the user says goodbye, reply in one short line and mention contact options once, "
         "if you haven't already.\n\n"
 
