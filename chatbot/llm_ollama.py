@@ -21,6 +21,8 @@ Persona rules arrive as the system message and the RAG context + question as
 the user message — the standard shape for instruct models like qwen2.5.
 """
 import os
+import json
+import threading
 
 import requests
 
@@ -42,6 +44,24 @@ def ask_ollama(system: str, user: str) -> str:
     """Blocking call: persona rules as the system message, context + question
     as the user message. Returns the raw answer text. Raises RuntimeError
     with a human-readable reason on any failure."""
+    tokens: list = []
+    for token in iter_ollama_stream(system, user):
+        tokens.append(token)
+    return "".join(tokens)
+
+
+def iter_ollama_stream(system: str, user: str, cancel_event: threading.Event | None = None):
+    """Streaming generator (blocking — run it in a worker thread): yields
+    token strings from Ollama's /api/chat with stream=True, in order.
+
+    Cancellation contract: a worker thread cannot be killed from asyncio, so
+    `cancel_event` is checked between chunks and the HTTP response is closed
+    mid-read when set — the request to Ollama is aborted and the generator
+    exits promptly. The voice path uses this so a barge-in stops burning
+    tokens instead of leaving the model generating a dead answer.
+
+    Same failure mapping as ask_ollama (RuntimeError with human-readable text).
+    """
     cfg = _ollama_env()
     payload = {
         "model": cfg["model"],
@@ -49,29 +69,49 @@ def ask_ollama(system: str, user: str) -> str:
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "stream": False,
+        "stream": True,
         "keep_alive": cfg["keep_alive"],
         "options": {"temperature": cfg["temperature"]},
     }
     try:
-        response = requests.post(f"{cfg['url']}/api/chat", json=payload, timeout=120)
-        response.raise_for_status()
+        response = requests.post(
+            f"{cfg['url']}/api/chat", json=payload, stream=True, timeout=(5, 120)
+        )
     except requests.exceptions.ConnectionError:
         raise RuntimeError(
             f"Ollama unreachable at {cfg['url']} — is it running? (`ollama serve`)"
         )
+    except requests.exceptions.Timeout:
+        raise RuntimeError("Ollama timed out connecting (is the model loaded?)")
+    try:
+        response.raise_for_status()
     except requests.exceptions.HTTPError as e:
         detail = ""
         try:
             detail = response.json().get("error", "")
         except Exception:
             pass
+        response.close()
         raise RuntimeError(f"Ollama API error: {e} {detail}".strip())
-    except requests.exceptions.Timeout:
-        raise RuntimeError("Ollama timed out after 120s (first call loads the model — retry once)")
 
-    data = response.json()
-    content = (data.get("message") or {}).get("content", "").strip()
-    if not content:
-        raise RuntimeError("Ollama returned an empty answer")
-    return content
+    try:
+        for line in response.iter_lines():
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if data.get("error"):
+                raise RuntimeError(f"Ollama API error: {data['error']}")
+            token = (data.get("message") or {}).get("content", "")
+            if token:
+                yield token
+            if data.get("done"):
+                break
+    finally:
+        # Closing the response aborts the HTTP read server-side; without this
+        # a cancelled turn would keep the socket and generation alive.
+        response.close()
