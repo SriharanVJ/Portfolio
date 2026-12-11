@@ -96,7 +96,12 @@ def _is_user_barge_in(text: str, answer: str) -> bool:
 # so the check is word-based, not punctuation-based — and deliberately
 # conservative: a false "finished" costs an early answer (recoverable by
 # barge-in), a false "unfinished" costs TURN_HOLD_SECONDS of latency.
-TURN_HOLD_SECONDS = 1.2
+TURN_HOLD_SECONDS = float(os.getenv("MURF_TURN_HOLD_SECONDS", "1.2"))
+
+# A final identical to the last answered turn within this window is treated
+# as a Murf re-delivery (its stream can double-emit finals) and dropped,
+# instead of spawning a second answer for the same question.
+DUPLICATE_TURN_WINDOW = float(os.getenv("MURF_DUPLICATE_TURN_WINDOW", "2.5"))
 
 _CONTINUERS = {
     # conjunctions / fillers
@@ -146,6 +151,13 @@ def _schedule_turn(state, texts):
         # timer, so measure from the last (re)schedule) — surfaced by voice_ws's
         # [TIMING] line
         state["stt_hold_s"] = time.perf_counter() - scheduled_at
+        # Murf occasionally re-delivers the same final (connection hiccup /
+        # bvc cleanup): an identical turn right after the last answer is a
+        # duplicate, not a new question
+        last_text, last_at = state.get("last_spawned_turn") or ("", 0.0)
+        if joined == last_text and time.monotonic() - last_at < DUPLICATE_TURN_WINDOW:
+            print(f"[VOICE][MURF] duplicate turn dropped: '{joined[:70]}'")
+            return
         spawn = state.get("spawn_answer")
         if spawn:
             print(f"[VOICE][MURF] turn complete -> answer: '{joined[:70]}'")
@@ -193,10 +205,11 @@ def make_murf_relay(murf_ws, browser_ws, state, spawn_answer, trigger_barge_in):
     Build the Murf -> browser relay coroutine (the Murf counterpart of
     voice_ws.whisper_to_browser). Shared state comes from voice_endpoint:
 
-      state["speaking"]  True while Kokoro audio is streaming to the browser
-      state["answer"]    the text currently being spoken (echo guard)
-      spawn_answer(text) start RAG+Gemini+TTS for a finished user turn
-      trigger_barge_in() cancel the in-flight answer + notify the browser
+      state["playback_active"]  True while bot audio is streaming to or playing
+                                in the browser (first audio chunk -> playback_done)
+      state["answer"]           the text being spoken so far (echo guard)
+      spawn_answer(text)        start RAG+LLM+TTS for a finished user turn
+      trigger_barge_in()        cancel the in-flight answer + notify the browser
 
     Also stashes spawn_answer in `state` so voice_ws's control-frame handler
     can extend the end-of-turn hold (extend_turn_hold) when the client's
@@ -218,12 +231,15 @@ def make_murf_relay(murf_ws, browser_ws, state, spawn_answer, trigger_barge_in):
 
             if etype in ("partial", "final"):
                 text = (event.get("transcript") or "").strip()
-                if state["speaking"]:
-                    # TTS audio is playing: real user speech is a barge-in; an
-                    # echo of the bot's own answer is ignored. Partials are not
-                    # forwarded to the browser during playback (transcript UI
-                    # would churn over the answer bubble).
-                    barge = bool(text) and _is_user_barge_in(text, state["answer"])
+                if state.get("playback_active"):
+                    # Bot audio is streaming or still playing in the browser:
+                    # real user speech is a barge-in; an echo of the bot's own
+                    # answer is ignored. Partials are not forwarded to the
+                    # browser during playback (transcript UI would churn over
+                    # the answer bubble). This MUST key off the playback
+                    # lifecycle, not TTS synthesis — synthesis can finish
+                    # seconds before the browser drains its audio queue.
+                    barge = bool(text) and _is_user_barge_in(text, state.get("answer") or "")
                     print(f"[VOICE][MURF] {etype} during TTS: '{text[:70]}' -> barge_in={barge}")
                     if barge:
                         trigger_barge_in()

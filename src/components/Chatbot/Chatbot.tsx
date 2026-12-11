@@ -22,6 +22,12 @@ const BARGE_SPEECH_MS = 300;     // sustained speech needed to fire
 const BARGE_ARM_DELAY_MS = 700;  // let AEC converge after playback starts
 const BARGE_COOLDOWN_MS = 800;   // one interrupt per utterance, not a machine gun
 
+// Mic frame size for the AudioWorklet: 640 samples = 40 ms at 16 kHz (Murf
+// recommends 20-100 ms; 40 ms cuts partial latency ~6x vs the old 256 ms
+// ScriptProcessor frames without multiplying WebSocket overhead). Override
+// with VITE_MIC_FRAME_MS=20 (320 samples) if the provider prefers smaller.
+const MIC_FRAME_MS = Number(import.meta.env.VITE_MIC_FRAME_MS || 40) || 40;
+
 type Status = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'error';
 
 // RMS (0..~0.5) of an AnalyserNode's time-domain data — drives the avatar effects
@@ -47,14 +53,22 @@ const Chatbot: React.FC = () => {
   const micCtxRef = useRef<AudioContext | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const silentGainRef = useRef<GainNode | null>(null);
   const playbackCtxRef = useRef<AudioContext | null>(null);
   const playingSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const nextStartRef = useRef(0);
   const lastEndRef = useRef(0); // scheduled end time of the last queued chunk
   const playbackTokenRef = useRef(0); // bumped on stopPlayback to cancel stale done-timers
+  const queueTokenRef = useRef(0);    // token of the run the queued chunks belong to
   const doneTimerRef = useRef<number | null>(null);
   const speakingRef = useRef(false);   // bot audio is streaming/playing (barge-in armed)
   const bargeArmAtRef = useRef(0);     // when the current playback started
+  const speakingGenRef = useRef<number | null>(null); // backend generation of the audio being played
+  const playbackStartAtRef = useRef(0); // when the first chunk of this turn arrived
+  // Binary TTS audio that lands after an interruption belongs to the dead
+  // generation — drop it instead of letting it leak into the new turn's queue
+  const suppressAudioRef = useRef(false);
   const vadRef = useRef<MicVAD | null>(null); // Silero VAD (neural speech detection)
   // Voice-reactive avatar: analysers on the mic and playback graphs feed CSS
   // variables (--mic-lvl / --tts-lvl) at 60fps without React re-renders
@@ -80,8 +94,8 @@ const Chatbot: React.FC = () => {
     lastEndRef.current = 0;
   }, []);
 
-  // Report real end-of-playback to the backend. Kokoro's `complete` arrives
-  // when SYNTHESIS ends, which can be seconds before the browser finishes
+  // Report real end-of-playback to the backend. Synthesis completion (the
+  // backend's tts_generating) can end seconds before the browser finishes
   // playing its queued chunks — the backend's barge-in window must stay open
   // until actual playback ends, or interruptions during the tail get misread
   // as new questions.
@@ -90,6 +104,11 @@ const Chatbot: React.FC = () => {
     const ws = wsRef.current;
     if (!ctx || !ws || ws.readyState !== WebSocket.OPEN) return;
     if (playingSourcesRef.current.length > 0) return;
+    // No active playback session, or stopPlayback() ran since these chunks
+    // were queued (token mismatch) — an interrupted turn must NOT report a
+    // playback_done that could clear a newer generation's barge-in window.
+    if (!speakingRef.current) return;
+    if (playbackTokenRef.current !== queueTokenRef.current) return;
     const remainingMs = (lastEndRef.current - ctx.currentTime) * 1000;
     const token = playbackTokenRef.current;
     if (remainingMs > 30) {
@@ -102,7 +121,15 @@ const Chatbot: React.FC = () => {
     doneTimerRef.current = null;
     speakingRef.current = false; // barge-in window closes with real playback
     setStatus(prev => (prev === 'speaking' ? 'listening' : prev));
-    ws.send(JSON.stringify({ type: 'playback_done' }));
+    // Echo the generation this playback belongs to + how long it played so
+    // the backend can drop stale frames and log real playback duration.
+    ws.send(JSON.stringify({
+      type: 'playback_done',
+      gen: speakingGenRef.current ?? undefined,
+      playback_ms: playbackStartAtRef.current
+        ? Math.round(performance.now() - playbackStartAtRef.current)
+        : undefined,
+    }));
   }, []);
 
   const playChunk = useCallback((int16: Int16Array) => {
@@ -127,6 +154,10 @@ const Chatbot: React.FC = () => {
     nextStartRef.current += buffer.duration;
     lastEndRef.current = nextStartRef.current;
 
+    // Chunks queued now belong to the current playback run (stopPlayback
+    // bumps the token, invalidating any done-report for this queue)
+    queueTokenRef.current = playbackTokenRef.current;
+
     playingSourcesRef.current.push(source);
     source.onended = () => {
       playingSourcesRef.current = playingSourcesRef.current.filter(s => s !== source);
@@ -147,6 +178,21 @@ const Chatbot: React.FC = () => {
     });
     streamRef.current = stream;
 
+    // Verify the browser actually applied the AEC/NS/AGC constraints (§7):
+    // getSettings reflects what the platform granted, which is what decides
+    // whether the bot's own TTS can leak into the STT feed.
+    try {
+      const track = stream.getAudioTracks()[0];
+      const s = (track?.getSettings?.() ?? {}) as Record<string, unknown>;
+      console.log('[VOICE] mic track settings (constraints applied):', JSON.stringify({
+        echoCancellation: s.echoCancellation,
+        noiseSuppression: s.noiseSuppression,
+        autoGainControl: s.autoGainControl,
+        sampleRate: s.sampleRate,
+        channelCount: s.channelCount,
+      }));
+    } catch { /* very old browsers */ }
+
     let ctx: AudioContext;
     try {
       ctx = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
@@ -162,10 +208,6 @@ const Chatbot: React.FC = () => {
     micAnalyser.fftSize = 512;
     source.connect(micAnalyser);
     micAnalyserRef.current = micAnalyser;
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    processorRef.current = processor;
-
-    const ratio = MIC_SAMPLE_RATE / ctx.sampleRate;
 
     // Barge-in run-length state (per session): sustained speech over the bot's
     // playback cuts the audio immediately and flags the backend
@@ -194,17 +236,22 @@ const Chatbot: React.FC = () => {
       }
     };
 
-    processor.onaudioprocess = (event: AudioProcessingEvent) => {
+    // Shared per-chunk handler: forward 16 kHz PCM16 to the backend (binary
+    // contract unchanged) and run the RMS barge-in detector over it. Both the
+    // AudioWorklet path and the legacy ScriptProcessor fallback land here.
+    const frameSamples = Math.max(160, Math.round((MIC_SAMPLE_RATE * MIC_FRAME_MS) / 1000));
+    const frameMs = (frameSamples / MIC_SAMPLE_RATE) * 1000;
+    const handleMicChunk = (int16: Int16Array) => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
-      const input = event.inputBuffer.getChannelData(0);
-
       if (speakingRef.current) {
         let sum = 0;
-        for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
-        const rms = Math.sqrt(sum / input.length);
-        const frameMs = (input.length / ctx.sampleRate) * 1000;
+        for (let i = 0; i < int16.length; i++) {
+          const v = int16[i] / 32768;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / int16.length);
         bargeRunMs = rms > BARGE_RMS ? bargeRunMs + frameMs : 0;
         const now = performance.now();
         if (
@@ -223,31 +270,75 @@ const Chatbot: React.FC = () => {
         bargeRunMs = 0;
       }
 
-      const outLength = Math.round(input.length * ratio);
-      const resampled = new Float32Array(outLength);
-      for (let i = 0; i < outLength; i++) {
-        const pos = i / ratio;
-        const idx = Math.floor(pos);
-        const frac = pos - idx;
-        const s0 = input[idx] ?? 0;
-        const s1 = input[idx + 1] ?? s0;
-        resampled[i] = s0 + frac * (s1 - s0);
-      }
-
-      const int16 = new Int16Array(outLength);
-      for (let i = 0; i < outLength; i++) {
-        const s = Math.max(-1, Math.min(1, resampled[i]));
-        int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-      }
       ws.send(int16.buffer);
     };
 
-    source.connect(processor);
-    // Destination is required for ScriptProcessor to fire; mute it to avoid echo
-    const silentGain = ctx.createGain();
-    silentGain.gain.value = 0;
-    processor.connect(silentGain);
-    silentGain.connect(ctx.destination);
+    // AudioWorklet capture (replaces the deprecated ScriptProcessorNode).
+    // The worklet resamples to 16 kHz on the audio render thread and emits
+    // fixed ~40 ms PCM16 frames; the main thread only forwards them.
+    let usingWorklet = false;
+    if (ctx.audioWorklet) {
+      try {
+        await ctx.audioWorklet.addModule('/audio/pcm-capture-worklet.js');
+        const node = new AudioWorkletNode(ctx, 'pcm-capture', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          processorOptions: { targetRate: MIC_SAMPLE_RATE, frameSamples },
+        });
+        node.port.onmessage = (e: MessageEvent) => handleMicChunk(e.data as Int16Array);
+        source.connect(node);
+        // The worklet node needs a path to a destination to be pulled; mute
+        // it — same zero-gain pattern as the ScriptProcessor it replaces.
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        node.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        workletNodeRef.current = node;
+        silentGainRef.current = silentGain;
+        usingWorklet = true;
+        console.log(`[VOICE] mic capture: AudioWorklet, ${frameSamples}-sample (${frameMs.toFixed(0)} ms) frames @ 16 kHz`);
+      } catch (e) {
+        console.warn('[VOICE] AudioWorklet unavailable, falling back to ScriptProcessor', e);
+      }
+    }
+
+    if (!usingWorklet) {
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      processorRef.current = processor;
+
+      const ratio = MIC_SAMPLE_RATE / ctx.sampleRate;
+
+      processor.onaudioprocess = (event: AudioProcessingEvent) => {
+        const input = event.inputBuffer.getChannelData(0);
+
+        const outLength = Math.round(input.length * ratio);
+        const resampled = new Float32Array(outLength);
+        for (let i = 0; i < outLength; i++) {
+          const pos = i / ratio;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = input[idx] ?? 0;
+          const s1 = input[idx + 1] ?? s0;
+          resampled[i] = s0 + frac * (s1 - s0);
+        }
+
+        const int16 = new Int16Array(outLength);
+        for (let i = 0; i < outLength; i++) {
+          const s = Math.max(-1, Math.min(1, resampled[i]));
+          int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+        handleMicChunk(int16);
+      };
+
+      source.connect(processor);
+      // Destination is required for ScriptProcessor to fire; mute it to avoid echo
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      silentGainRef.current = silentGain;
+    }
 
     // Silero VAD (primary barge-in / speech detector). Dynamic import so the
     // ONNX runtime stays out of the initial page load; the model and wasm
@@ -263,7 +354,9 @@ const Chatbot: React.FC = () => {
         resumeStream: async (s) => s,
         baseAssetPath: '/vad/',
         onnxWASMBasePath: '/vad/',
-        model: 'v5',
+        // silero_vad_v6.onnx in /public/vad is the official v6.3 weights
+        // (snakers4/silero-vad 6.3) — same graph interface, drop-in for v6.2
+        model: 'v6',
         positiveSpeechThreshold: 0.6,
         negativeSpeechThreshold: 0.4,
         minSpeechMs: 250,       // ignore coughs and clicks
@@ -282,10 +375,22 @@ const Chatbot: React.FC = () => {
     vadRef.current?.destroy().catch(() => undefined);
     vadRef.current = null;
     micAnalyserRef.current = null;
+    // AudioWorklet teardown: close the message port (stops the render-thread
+    // postMessage stream) and disconnect the node before the context dies
+    if (workletNodeRef.current) {
+      try {
+        workletNodeRef.current.port.onmessage = null;
+        workletNodeRef.current.port.close();
+        workletNodeRef.current.disconnect();
+      } catch { /* already torn down */ }
+      workletNodeRef.current = null;
+    }
     processorRef.current?.disconnect();
     micSourceRef.current?.disconnect();
+    silentGainRef.current?.disconnect();
     processorRef.current = null;
     micSourceRef.current = null;
+    silentGainRef.current = null;
     streamRef.current?.getTracks().forEach(t => t.stop());
     streamRef.current = null;
     micCtxRef.current?.close().catch(() => undefined);
@@ -360,14 +465,23 @@ const Chatbot: React.FC = () => {
             break;
           case 'thinking':
             speakingRef.current = false;
+            // A newer generation is starting; any binary frames still in
+            // flight from the previous one must not enter the queue
+            suppressAudioRef.current = true;
             setStatus('thinking');
             break;
           case 'speaking':
+            // First audio chunk of a generation is about to arrive: capture
+            // its generation (echoed back in playback_done) and un-suppress
+            speakingGenRef.current = typeof data.gen === 'number' ? data.gen : null;
+            suppressAudioRef.current = false;
+            playbackStartAtRef.current = performance.now();
             setStatus('speaking');
             break;
           // speaking_done is gone: the browser knows when playback actually
           // ends and reports `playback_done` to the backend itself
           case 'interruption':
+            suppressAudioRef.current = true;
             stopPlayback();
             setStatus('listening');
             break;
@@ -376,6 +490,10 @@ const Chatbot: React.FC = () => {
             break;
         }
       } else if (event.data instanceof ArrayBuffer) {
+        // Audio from a dead generation (interrupted / replaced turn) never
+        // enters the playback queue — the backend also stops sending it, this
+        // is the belt-and-suspenders for frames already in flight
+        if (suppressAudioRef.current) return;
         // First audio chunk opens the barge-in window (armed after a short
         // AEC-convergence delay so the bot never interrupts itself)
         if (!speakingRef.current) {
@@ -406,6 +524,9 @@ const Chatbot: React.FC = () => {
       rafRef.current = null;
     }
     playAnalyserRef.current = null;
+    suppressAudioRef.current = false;
+    speakingGenRef.current = null;
+    playbackStartAtRef.current = 0;
     wsRef.current?.close();
     wsRef.current = null;
     stopMic();
