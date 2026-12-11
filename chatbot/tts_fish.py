@@ -78,10 +78,20 @@ async def open_fish_tts():
     return ws
 
 
-async def send_fish_text(ws, text: str):
-    """Push the whole answer, force immediate synthesis, then end the input."""
+async def send_fish_sentence(ws, text: str):
+    """Push one sentence and force immediate synthesis of it. Fish's live
+    protocol accepts incremental TextEvents — audio for sentence N streams
+    back while sentences N+1... are still being generated upstream, which is
+    what cuts time-to-first-audio for long answers. Text must arrive in order;
+    Fish synthesizes the buffer it has received so far."""
     await ws.send(msgpack.packb({"event": "text", "text": text}))
     await ws.send(msgpack.packb({"event": "flush"}))
+
+
+async def finish_fish_input(ws):
+    """End the input stream: no more text will arrive. Fish then finishes
+    synthesizing everything already sent and emits the final `finish` event.
+    (The event is "stop", NOT "close".)"""
     await ws.send(msgpack.packb({"event": "stop"}))
 
 

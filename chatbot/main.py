@@ -6,6 +6,7 @@ import faiss
 import numpy as np
 import PyPDF2
 import asyncio
+import threading
 import time
 import requests
 from sentence_transformers import SentenceTransformer
@@ -16,8 +17,12 @@ from pydantic import BaseModel
 from typing import Optional, List
 from dotenv import load_dotenv
 
-from voice_ws import router as voice_ws_router, set_answer_provider
-from llm_ollama import ask_ollama
+from voice_ws import (
+    router as voice_ws_router,
+    set_answer_provider,
+    set_answer_stream_provider,
+)
+from llm_ollama import ask_ollama, iter_ollama_stream
 
 # -------------------- Load environment variables --------------------
 load_dotenv()
@@ -29,6 +34,9 @@ if PDF_FILE_PATH and not os.path.isabs(PDF_FILE_PATH):
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 # LLM provider: "gemini" (cloud/paid) or "ollama" (local/open-source, llm_ollama.py)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+# Model + timeout knobs (timeouts bound a hung provider instead of freezing a turn)
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
 TTS_URL = os.getenv("TTS_URL", "")
 FASTAPI_PORT = int(os.getenv("FASTAPI_PORT", 8000))
 
@@ -73,6 +81,15 @@ client = None
 
 # -------------------- Utility Functions --------------------
 def load_pdf(file_path: str) -> str:
+    # Clean text source (.md/.txt) is read as-is: PyPDF2 mangles bullets and
+    # column layout into \x7f garbage, which fed the bot garbled context
+    if file_path.lower().endswith((".md", ".txt")):
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception as e:
+            print(f"Error reading text file: {e}")
+            return ""
     text = ""
     try:
         with open(file_path, "rb") as f:
@@ -105,7 +122,6 @@ def build_faiss_index_from_file(file_path: str):
         raise RuntimeError("No text could be extracted from PDF.")
 
     chunks = chunk_text(text)
-    print("#############",chunks)
     documents = chunks
 
     embeddings = embedder.encode(chunks)
@@ -177,7 +193,15 @@ async def startup_event():
         try:
             if not GEMINI_API_KEY:
                 raise ValueError("Missing GEMINI_API_KEY")
-            client = google.genai.Client(api_key=GEMINI_API_KEY)
+            # Bind every Gemini HTTP call to the LLM timeout so a hung request
+            # cannot freeze a turn indefinitely
+            try:
+                http_options = google.genai.types.HttpOptions(
+                    timeout_ms=int(LLM_TIMEOUT_SECONDS * 1000)
+                )
+                client = google.genai.Client(api_key=GEMINI_API_KEY, http_options=http_options)
+            except AttributeError:  # older SDK without HttpOptions
+                client = google.genai.Client(api_key=GEMINI_API_KEY)
             print("✅ Gemini client ready.")
         except Exception as e:
             print(f"❌ Gemini init error: {e}")
@@ -209,26 +233,21 @@ GREETING_PROMPT = "__greeting__"
 GREETING = "Hey there! I'm Sriharan's AI assistant. Welcome to his portfolio! I'm here to help you get to know Sriharan, his technical background, projects, skills, and experience. You can ask me anything about his work, technologies he's passionate about, or the projects he's built. Think of me as your personal gateway to Sriharan. So, what would you like to know about him today?"
 
 
-def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
-    """RAG retrieve + LLM answer (Gemini cloud or Ollama local, per LLM_PROVIDER).
-    Blocking; async callers should run it via asyncio.to_thread. `timings`, when
-    given, receives the per-stage seconds ("rag", "llm") for latency logging."""
-    if user_input == GREETING_PROMPT:
-        return GREETING
-    if LLM_PROVIDER == "gemini" and client is None:
-        raise RuntimeError("Gemini not initialized.")
-    if index is None:
-        raise RuntimeError("FAISS index missing. Check PDF file.")
+def _retrieve_for_answer(user_input: str) -> str:
+    """RAG retrieval shared by both answer paths. k=5: the knowledge file is
+    ~4k chars (~1k tokens) — retrieve every chunk so no section is hidden from
+    the LLM. The old k=1 picked one wrong 1000-char slice per question, which
+    caused most hallucinated answers. Sync (embedder is CPU-bound); async
+    callers run it via asyncio.to_thread."""
+    return "\n".join(retrieve_context(user_input, k=5))
 
-    t0 = time.perf_counter()
-    context = "\n".join(retrieve_context(user_input))
-    rag_s = time.perf_counter() - t0
 
-    # Persona rules are shared by both providers: "Sri", the third-person AI
-    # assistant on the portfolio. Details about Sriharan (companies, years,
-    # education, contact) come from the retrieved resume context — the ABOUT
-    # list below is only the summary, and anything in neither source is
-    # unknown and must not be invented.
+def _persona_prompt(user_input: str, context: str) -> tuple:
+    """Persona rules + RAG context + question, shared by both providers and
+    both answer paths. Details about Sriharan (companies, years, education,
+    contact) come from the retrieved resume context — the ABOUT list below is
+    only the summary, and anything in neither source is unknown and must not
+    be invented. Returns (rules, body)."""
     rules = (
         "# ROLE\n"
         "You are Sri, the voice assistant on Sriharan Vijayakumar's portfolio website. "
@@ -323,6 +342,30 @@ def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
         "Never mention the resume, context, or document."
     )
     body = f"Context:\n{context}\n\nQuestion:\n{user_input}"
+    return rules, body
+
+
+def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
+    """RAG retrieve + LLM answer (Gemini cloud or Ollama local, per LLM_PROVIDER).
+    Blocking; async callers should run it via asyncio.to_thread. `timings`, when
+    given, receives the per-stage seconds ("rag", "llm") for latency logging.
+    NOTE: the voice path uses generate_answer_stream instead — a cancelled turn
+    cannot interrupt a to_thread() call (the thread runs to completion), which
+    is exactly what this sync path does for /chat."""
+    if user_input == GREETING_PROMPT:
+        if timings is not None:
+            timings.update(rag=0.0, llm=0.0)
+        return GREETING
+    if LLM_PROVIDER == "gemini" and client is None:
+        raise RuntimeError("Gemini not initialized.")
+    if index is None:
+        raise RuntimeError("FAISS index missing. Check PDF file.")
+
+    t0 = time.perf_counter()
+    context = _retrieve_for_answer(user_input)
+    rag_s = time.perf_counter() - t0
+
+    rules, body = _persona_prompt(user_input, context)
 
     t1 = time.perf_counter()
     if LLM_PROVIDER == "ollama":
@@ -330,7 +373,7 @@ def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
     else:
         prompt = f"{rules}\n\n{body}\n\nAnswer:"
         response = client.models.generate_content(
-            model="gemini-3.1-flash-lite",
+            model=GEMINI_MODEL,
             contents=[prompt],
             config=google.genai.types.GenerateContentConfig(temperature=0.7)
         )
@@ -344,8 +387,112 @@ def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
     return normalize_text_case(answer)
 
 
+async def generate_answer_stream(user_input: str, timings: Optional[dict] = None):
+    """Async streaming variant for the voice path: yields text chunks IN ORDER
+    as the LLM produces them (sentence buffering happens in voice_ws).
+
+    Cancellation contract (honest version):
+    - Gemini uses the SDK's async streaming API (`client.aio.models...`), so an
+      asyncio cancellation genuinely aborts the HTTP stream.
+    - Ollama's generator is blocking and runs in a worker thread; a cancelled
+      asyncio task CANNOT kill that thread. Instead the consumer sets a
+      threading.Event that the generator checks between chunks — the response
+      read is aborted and the thread exits promptly (see iter_ollama_stream).
+      Results are additionally discarded via voice_ws's generation counter,
+      so nothing stale is ever spoken either way.
+    `timings` receives rag / llm_ttft / llm seconds for the [TIMING] log."""
+    if user_input == GREETING_PROMPT:
+        if timings is not None:
+            timings.update(rag=0.0, llm=0.0, llm_ttft=0.0)
+        yield GREETING
+        return
+    if LLM_PROVIDER == "gemini" and client is None:
+        raise RuntimeError("Gemini not initialized.")
+    if index is None:
+        raise RuntimeError("FAISS index missing. Check PDF file.")
+
+    t0 = time.perf_counter()
+    context = await asyncio.to_thread(_retrieve_for_answer, user_input)
+    if timings is not None:
+        timings["rag"] = time.perf_counter() - t0
+
+    rules, body = _persona_prompt(user_input, context)
+    t1 = time.perf_counter()
+    got_first = False
+
+    def _mark_first():
+        nonlocal got_first
+        if not got_first:
+            got_first = True
+            if timings is not None and "llm_ttft" not in timings:
+                timings["llm_ttft"] = time.perf_counter() - t1
+
+    if LLM_PROVIDER == "ollama":
+        # Bridge the blocking thread-side generator into asyncio via a queue.
+        # The cancel_event makes a barge-in abort the HTTP read in the thread
+        # (see iter_ollama_stream) — the thread cannot be killed outright.
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        done_sentinel = object()
+        cancel_event = threading.Event()
+
+        def _produce():
+            try:
+                for token in iter_ollama_stream(rules, body, cancel_event):
+                    loop.call_soon_threadsafe(queue.put_nowait, token)
+                    if cancel_event.is_set():
+                        break
+            except Exception as e:
+                loop.call_soon_threadsafe(queue.put_nowait, e)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, done_sentinel)
+
+        threading.Thread(target=_produce, daemon=True, name="ollama-stream").start()
+        try:
+            while True:
+                item = await queue.get()
+                if item is done_sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                _mark_first()
+                yield item
+        finally:
+            # Runs on normal completion AND on cancellation/timeout: stop the
+            # worker thread's HTTP read as soon as possible.
+            cancel_event.set()
+        if timings is not None:
+            timings["llm"] = time.perf_counter() - t1
+        return
+
+    # Gemini: async streaming — real cancellation propagates to the HTTP call.
+    prompt = f"{rules}\n\n{body}\n\nAnswer:"
+    try:
+        async with asyncio.timeout(LLM_TIMEOUT_SECONDS):
+            async for chunk in client.aio.models.generate_content_stream(
+                model=GEMINI_MODEL,
+                contents=[prompt],
+                config=google.genai.types.GenerateContentConfig(temperature=0.7),
+            ):
+                try:
+                    text = chunk.text
+                except ValueError:  # candidate has no text part (e.g. safety block)
+                    text = ""
+                if not text:
+                    continue
+                _mark_first()
+                yield text
+    except TimeoutError:
+        raise RuntimeError(f"LLM timed out after {LLM_TIMEOUT_SECONDS:.0f}s")
+    if timings is not None:
+        timings["llm"] = time.perf_counter() - t1
+
+
 # -------------------- Voice WebSocket (browser ↔ Whisper STT ↔ Gemini ↔ Kokoro TTS) --------------------
+# Two providers: the streaming one for the voice path (sentence-level TTS, real
+# cancellation) and the sync one as fallback for callers that don't stream.
 set_answer_provider(generate_answer)
+set_answer_stream_provider(generate_answer_stream)
 app.include_router(voice_ws_router)
 
 
