@@ -23,6 +23,7 @@ from voice_ws import (
     set_answer_stream_provider,
 )
 from llm_ollama import ask_ollama, iter_ollama_stream
+from llm_groq import ask_groq, iter_groq_stream
 
 # -------------------- Load environment variables --------------------
 load_dotenv()
@@ -32,7 +33,8 @@ PDF_FILE_PATH = os.getenv("FILE_PATH", "")  # your single PDF file
 if PDF_FILE_PATH and not os.path.isabs(PDF_FILE_PATH):
     PDF_FILE_PATH = os.path.join(os.path.dirname(__file__), PDF_FILE_PATH)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-# LLM provider: "gemini" (cloud/paid) or "ollama" (local/open-source, llm_ollama.py)
+# LLM provider: "gemini" (cloud/paid), "ollama" (local/open-source, llm_ollama.py)
+# or "groq" (cloud, fast LPU inference, llm_groq.py)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 # Model + timeout knobs (timeouts bound a hung provider instead of freezing a turn)
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
@@ -188,7 +190,8 @@ async def startup_event():
     print(f"🧠 LLM provider: {LLM_PROVIDER}")
 
     # Initialize the cloud LLM (Gemini) — only needed when LLM_PROVIDER=gemini;
-    # the local Ollama provider (llm_ollama.py) answers otherwise
+    # the local Ollama / cloud Groq providers (llm_ollama.py / llm_groq.py)
+    # answer otherwise and manage their own client internally
     if LLM_PROVIDER == "gemini":
         try:
             if not GEMINI_API_KEY:
@@ -206,6 +209,11 @@ async def startup_event():
         except Exception as e:
             print(f"❌ Gemini init error: {e}")
             client = None
+    elif LLM_PROVIDER == "groq":
+        if os.getenv("GROQ_API_KEY"):
+            print("✅ Groq selected (chatbot/llm_groq.py).")
+        else:
+            print("❌ Groq selected but GROQ_API_KEY is missing.")
     else:
         print("🧠 Gemini client skipped (ollama is the answering provider).")
 
@@ -370,6 +378,8 @@ def generate_answer(user_input: str, timings: Optional[dict] = None) -> str:
     t1 = time.perf_counter()
     if LLM_PROVIDER == "ollama":
         answer = ask_ollama(rules, body)
+    elif LLM_PROVIDER == "groq":
+        answer = ask_groq(rules, body)
     else:
         prompt = f"{rules}\n\n{body}\n\nAnswer:"
         response = client.models.generate_content(
@@ -427,18 +437,21 @@ async def generate_answer_stream(user_input: str, timings: Optional[dict] = None
             if timings is not None and "llm_ttft" not in timings:
                 timings["llm_ttft"] = time.perf_counter() - t1
 
-    if LLM_PROVIDER == "ollama":
+    if LLM_PROVIDER in ("ollama", "groq"):
         # Bridge the blocking thread-side generator into asyncio via a queue.
-        # The cancel_event makes a barge-in abort the HTTP read in the thread
-        # (see iter_ollama_stream) — the thread cannot be killed outright.
+        # Both Ollama's and Groq's SDKs/HTTP clients are synchronous, so each
+        # runs its stream in a worker thread — the cancel_event makes a
+        # barge-in abort the HTTP read in that thread (see iter_ollama_stream
+        # / iter_groq_stream) since the thread itself cannot be killed outright.
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
         done_sentinel = object()
         cancel_event = threading.Event()
+        stream_fn = iter_ollama_stream if LLM_PROVIDER == "ollama" else iter_groq_stream
 
         def _produce():
             try:
-                for token in iter_ollama_stream(rules, body, cancel_event):
+                for token in stream_fn(rules, body, cancel_event):
                     loop.call_soon_threadsafe(queue.put_nowait, token)
                     if cancel_event.is_set():
                         break
@@ -447,7 +460,7 @@ async def generate_answer_stream(user_input: str, timings: Optional[dict] = None
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, done_sentinel)
 
-        threading.Thread(target=_produce, daemon=True, name="ollama-stream").start()
+        threading.Thread(target=_produce, daemon=True, name=f"{LLM_PROVIDER}-stream").start()
         try:
             while True:
                 item = await queue.get()

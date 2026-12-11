@@ -5,6 +5,7 @@ websockets==13.1
 # Fish Audio TTS-live protocol (msgpack frames, only used when TTS_PROVIDER=fish)
 msgpack>=1.0.5
 google-genai==1.39.1
+groq==1.7.0
 sentence-transformers==5.1.1
 faiss-cpu==1.12.0
 PyPDF2==3.0.1
